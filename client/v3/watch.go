@@ -44,6 +44,10 @@ const (
 
 	// InvalidWatchID represents an invalid watch ID and prevents duplication with an existing watch.
 	InvalidWatchID = -1
+
+	// watcherStreamBufWarnThreshold is the initial watcherStream.buf backlog size
+	// that triggers a warning.
+	watcherStreamBufWarnThreshold = 1024
 )
 
 type Event mvccpb.Event
@@ -241,6 +245,8 @@ type watcherStream struct {
 
 	// buf holds all events received from etcd but not yet consumed by the client
 	buf []*WatchResponse
+	// nextBufWarnLen is the next buf length that will trigger a backlog warning.
+	nextBufWarnLen int
 }
 
 func NewWatcher(c *Client) Watcher {
@@ -555,7 +561,8 @@ func (w *watchGRPCStream) run() {
 					id:      InvalidWatchID,
 					outc:    outc,
 					// unbuffered so resumes won't cause repeat events
-					recvc: make(chan *WatchResponse),
+					recvc:          make(chan *WatchResponse),
+					nextBufWarnLen: watcherStreamBufWarnThreshold,
 				}
 
 				ws.donec = make(chan struct{})
@@ -816,6 +823,9 @@ func (w *watchGRPCStream) serveSubstream(ws *watcherStream, resumec chan struct{
 			}
 			ws.buf[0] = nil
 			ws.buf = ws.buf[1:]
+			if len(ws.buf) == 0 {
+				ws.nextBufWarnLen = watcherStreamBufWarnThreshold
+			}
 		case wr, ok := <-ws.recvc:
 			if !ok {
 				// shutdown from closeSubstream
@@ -865,6 +875,7 @@ func (w *watchGRPCStream) serveSubstream(ws *watcherStream, resumec chan struct{
 
 			// TODO pause channel if buffer gets too large
 			ws.buf = append(ws.buf, wr)
+			w.warnIfBufBacklogged(ws)
 		case <-w.ctx.Done():
 			return
 		case <-ws.initReq.ctx.Done():
@@ -875,6 +886,24 @@ func (w *watchGRPCStream) serveSubstream(ws *watcherStream, resumec chan struct{
 		}
 	}
 	// lazily send cancel message if events on missing id
+}
+
+func (w *watchGRPCStream) warnIfBufBacklogged(ws *watcherStream) {
+	if w.lg == nil {
+		return
+	}
+	bufLen := len(ws.buf)
+	if bufLen < ws.nextBufWarnLen {
+		return
+	}
+	w.lg.Warn(
+		"watcher substream buffer is backlogged; subscriber may be too slow to consume events",
+		zap.Int64("watch-id", ws.id),
+		zap.String("key", ws.initReq.key),
+		zap.String("range-end", ws.initReq.end),
+		zap.Int("buffered-responses", bufLen),
+	)
+	ws.nextBufWarnLen *= 2
 }
 
 func (w *watchGRPCStream) newWatchClient() (pb.Watch_WatchClient, error) {
