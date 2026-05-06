@@ -28,16 +28,22 @@ import (
 
 type TestReport struct {
 	Logger          *zap.Logger
+	ReportPath      string
 	Cluster         *e2e.EtcdProcessCluster
 	ServersDataPath map[string]string
 	Client          []ClientReport
 	Visualize       func(lg *zap.Logger, path string) error
 	Traffic         *TrafficDetail
+	dataSaved       bool
 }
 
-func (r *TestReport) Report(path string) error {
+func (r *TestReport) ReportData() error {
+	path, err := r.reportPath()
+	if err != nil {
+		return err
+	}
 	r.Logger.Info("Saving robustness test report", zap.String("path", path))
-	err := os.RemoveAll(path)
+	err = os.RemoveAll(path)
 	if err != nil {
 		r.Logger.Error("Failed to remove report dir", zap.Error(err))
 	}
@@ -58,12 +64,43 @@ func (r *TestReport) Report(path string) error {
 			return err
 		}
 	}
-	if r.Visualize != nil {
-		if err := r.Visualize(r.Logger, filepath.Join(path, "history.html")); err != nil {
-			return err
-		}
-	}
+	r.dataSaved = true
 	return nil
+}
+
+func (r *TestReport) ReportVisualization() error {
+	if r.Visualize == nil {
+		return fmt.Errorf("cannot save report visualization: visualizer is not set")
+	}
+	path, err := r.reportPath()
+	if err != nil {
+		return err
+	}
+	return r.Visualize(r.Logger, filepath.Join(path, "history.html"))
+}
+
+func (r *TestReport) Finalize(keep bool) error {
+	if !r.dataSaved {
+		return nil
+	}
+	if !keep {
+		r.Logger.Info("Removing robustness test report", zap.String("path", r.ReportPath))
+		return os.RemoveAll(r.ReportPath)
+	}
+	r.Logger.Info("Keeping robustness test report", zap.String("path", r.ReportPath))
+	if r.Visualize == nil {
+		r.Logger.Info("No visualization available to be saved", zap.String("path", r.ReportPath))
+		return nil
+	}
+	r.Logger.Info("Adding visualization to test report", zap.String("path", r.ReportPath))
+	return r.ReportVisualization()
+}
+
+func (r *TestReport) reportPath() (string, error) {
+	if r.ReportPath == "" {
+		return "", fmt.Errorf("report path is not set")
+	}
+	return r.ReportPath, nil
 }
 
 func ServerDataPaths(c *e2e.EtcdProcessCluster) map[string]string {

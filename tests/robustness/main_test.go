@@ -88,10 +88,10 @@ func TestRobustnessRegression(t *testing.T) {
 }
 
 func testRobustness(ctx context.Context, t *testing.T, lg *zap.Logger, s scenarios.TestScenario, c *e2e.EtcdProcessCluster) {
-	serverDataPaths := report.ServerDataPaths(c)
 	r := report.TestReport{
 		Logger:          lg,
-		ServersDataPath: serverDataPaths,
+		ReportPath:      testResultsDirectory(t),
+		ServersDataPath: report.ServerDataPaths(c),
 		Traffic:         &report.TrafficDetail{ExpectUniqueRevision: s.Traffic.ExpectUniqueRevision()},
 	}
 	// t.Failed() returns false during panicking. We need to forcibly
@@ -99,16 +99,14 @@ func testRobustness(ctx context.Context, t *testing.T, lg *zap.Logger, s scenari
 	// Refer to: https://github.com/golang/go/issues/49929
 	panicked := true
 	defer func() {
-		_, persistResults := os.LookupEnv("PERSIST_RESULTS")
-		shouldReport := t.Failed() || panicked || persistResults
-		if shouldReport {
-			path := testResultsDirectory(t)
-			if err := r.Report(path); err != nil {
-				t.Error(err)
-			}
+		if err := r.Finalize(shouldKeepReport(t, panicked)); err != nil {
+			t.Error(err)
 		}
 	}()
 	r.Client = runScenario(ctx, t, s, lg, c)
+	if err := r.ReportData(); err != nil {
+		t.Error(err)
+	}
 	persistedRequests, err := report.PersistedRequestsCluster(lg, c)
 	if err != nil {
 		t.Error(err)
@@ -122,6 +120,11 @@ func testRobustness(ctx context.Context, t *testing.T, lg *zap.Logger, s scenari
 		t.Error(err)
 	}
 	panicked = false
+}
+
+func shouldKeepReport(t *testing.T, panicked bool) bool {
+	_, persistResults := os.LookupEnv("PERSIST_RESULTS")
+	return t.Failed() || panicked || persistResults
 }
 
 func runScenario(ctx context.Context, t *testing.T, s scenarios.TestScenario, lg *zap.Logger, clus *e2e.EtcdProcessCluster) (reports []report.ClientReport) {
