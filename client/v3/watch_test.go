@@ -18,6 +18,8 @@ import (
 	"context"
 	"testing"
 
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc/metadata"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
@@ -104,5 +106,93 @@ func TestStreamKeyFromCtx(t *testing.T) {
 				t.Errorf("streamKeyFromCtx() = %v, expected %v", actual, tt.expected)
 			}
 		})
+	}
+}
+
+func TestWarnIfBufBacklogged(t *testing.T) {
+	tests := []struct {
+		name            string
+		bufLen          int
+		nextBufWarnLen  int
+		wantLogs        int
+		wantNextWarnLen int
+	}{
+		{
+			name:            "does not print log when not exceeding warn threshold",
+			bufLen:          watcherStreamBufWarnThreshold - 1,
+			nextBufWarnLen:  watcherStreamBufWarnThreshold,
+			wantLogs:        0,
+			wantNextWarnLen: watcherStreamBufWarnThreshold,
+		},
+		{
+			name:            "logs when exceeding warn threshold",
+			bufLen:          watcherStreamBufWarnThreshold + 1,
+			nextBufWarnLen:  watcherStreamBufWarnThreshold,
+			wantLogs:        1,
+			wantNextWarnLen: watcherStreamBufWarnThreshold * 2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			core, logs := observer.New(zap.WarnLevel)
+			w := &watchGRPCStream{lg: zap.New(core)}
+			ws := &watcherStream{
+				buf:            make([]*WatchResponse, tt.bufLen),
+				nextBufWarnLen: tt.nextBufWarnLen,
+			}
+
+			w.warnIfBufBacklogged(ws)
+
+			if logs.Len() != tt.wantLogs {
+				t.Fatalf("expected %d warning logs, got %d", tt.wantLogs, logs.Len())
+			}
+			if ws.nextBufWarnLen != tt.wantNextWarnLen {
+				t.Fatalf("expected nextBufWarnLen %d, got %d", tt.wantNextWarnLen, ws.nextBufWarnLen)
+			}
+		})
+	}
+}
+
+func TestServeSubstreamResetsBufWarnLenWhenBufferDrained(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	ctx, cancel := context.WithCancel(t.Context())
+	buf := make([]*WatchResponse, watcherStreamBufWarnThreshold)
+	for i := range buf {
+		buf[i] = &WatchResponse{}
+	}
+	w := &watchGRPCStream{
+		ctx:      ctx,
+		closingc: make(chan *watcherStream, 1),
+		lg:       zap.New(core),
+	}
+	ws := &watcherStream{
+		initReq:        watchRequest{ctx: t.Context()},
+		outc:           make(chan WatchResponse, 1),
+		recvc:          make(chan *WatchResponse),
+		donec:          make(chan struct{}),
+		buf:            buf,
+		nextBufWarnLen: watcherStreamBufWarnThreshold,
+	}
+
+	w.warnIfBufBacklogged(ws)
+	if logs.Len() != 1 {
+		t.Fatalf("expected 1 warning log, got %d", logs.Len())
+	}
+	if ws.nextBufWarnLen != watcherStreamBufWarnThreshold*2 {
+		t.Fatalf("expected nextBufWarnLen %d, got %d", watcherStreamBufWarnThreshold*2, ws.nextBufWarnLen)
+	}
+
+	w.wg.Add(1)
+	go w.serveSubstream(ws, make(chan struct{}))
+
+	for range watcherStreamBufWarnThreshold {
+		<-ws.outc
+	}
+	cancel()
+	<-ws.donec
+
+	if ws.nextBufWarnLen != watcherStreamBufWarnThreshold {
+		t.Fatalf("expected nextBufWarnLen reset to %d, got %d", watcherStreamBufWarnThreshold, ws.nextBufWarnLen)
 	}
 }
